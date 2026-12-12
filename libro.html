@@ -782,7 +782,7 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
     if (cambios && cambios.categoria) recordarRubro(cambios.categoria);
     var nuevo = Object.assign({}, m, cambios);
     // Si solo cambian datos que no mueven plata (a qué cargo/mes corresponde, rubro, unidad), la caja cerrada no lo frena; el mes cerrado sí.
-    var INFO = ["cargo_id", "periodo", "categoria", "unidad", "edificio", "periodo_cargo", "desc", "bien"];
+    var INFO = ["cargo_id", "periodo", "categoria", "unidad", "edificio", "periodo_cargo", "desc", "bien", "var_visto"];
     var soloInfo = Object.keys(cambios).every(function (k) { return INFO.indexOf(k) >= 0; });
     var mesCerr = function (x) { var f = String(x.fecha || "").slice(0, 7); return cerrado(x.periodo) ? "El mes " + x.periodo + " está cerrado." : cerrado(f) ? "El mes " + f + " está cerrado." : null; };
     // Con tarjeta, cambiar la fecha (el resumen) o la descripción se puede aunque el mes esté cerrado: el mes al que corresponde no cambia.
@@ -2636,6 +2636,17 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
   // ---------- Facturas de servicios (paso 2): cada factura del período es un pendiente ----------
   // Estados: falta cargar (no hay monto) → a pagar (Cris cargó monto y vencimiento) → pagada.
   // Se guardan en base/fijos → facturas, clave = servicio__período__n° de factura. Los pagos llevan tramo para saber qué factura pagaron.
+  // Variación grande: el monto nuevo se compara con el último (estimado = último pago). Más del % de Config → pide motivo y avisa al admin.
+  function varPct() { var c = (S.config && S.config.recargos) || {}; return c.var_pct != null ? +c.var_pct : 15; }
+  function refTramo(f, i) { var u = (f.ult_tramo || {})[i]; return +u || (nTramos(f) > 1 ? Math.round((+f.monto || 0) / nTramos(f)) : +f.monto || 0); }
+  function variacion(monto, ref) { if (!(ref > 0) || !(monto > 0)) return null; var d = monto / ref - 1; return Math.abs(d) * 100 > varPct() ? Math.round(d * 100) : null; }
+  function txtVar(d, ref) { return (d > 0 ? "subió " : "bajó ") + Math.abs(d) + "% (antes " + $$(ref) + ")"; }
+  // Pide el motivo en el aviso del formulario; devuelve el motivo escrito, o null si todavía falta (y muestra el campo).
+  function motivoVar(av, d, ref, idm) {
+    var e = $("#" + idm); if (e && e.value.trim()) return e.value.trim();
+    av.innerHTML = '<div class="aviso mal cl-nuevo"><b>Variación grande: ' + txtVar(d, ref) + '.</b><label style="display:block;margin-top:6px">Motivo (obligatorio)<input id="' + idm + '" maxlength="120" style="width:100%" placeholder="ej. aumento de tarifa, deuda anterior, 2 bimestres…"></label></div>';
+    var n = $("#" + idm); if (n) n.focus(); return null;
+  }
   function nTramos(f) { return esUnica(f) ? 1 : Math.max(1, (f.tramos || []).length); }
   function factKey(f, p, i) { return f.id + "__" + p + "__" + i; }
   function facturaDe(f, p, i) { return obj((S.fijos || {}).facturas)[factKey(f, p, i)] || null; }
@@ -2646,7 +2657,7 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
     (ps || []).forEach(function (m) { if (!(m.tramo >= 0) || m.tramo >= n) suelto += m.monto; });
     for (var i = 0; i < n; i++) {
       var fa = facturaDe(f, p, i), t = (f.tramos || [])[i] || {}, tag = (ps || []).filter(function (m) { return m.tramo === i; }).reduce(function (s, m) { return s + m.monto; }, 0);
-      var e = fa && +fa.monto ? +fa.monto : n > 1 ? Math.round(est / n) : est;
+      var e = fa && +fa.monto ? +fa.monto : refTramo(f, i);
       xs.push({ i: i, n: n, fa: fa, esp: e, pag: tag, llega: i ? t.llega : f.dia_llega || t.llega, vence: fa && fa.vence ? fa.vence : esUnica(f) ? vtoFijo(f, p) : diaEn(p, i ? t.vence : f.dia_vto || t.vence) });
     }
     xs.forEach(function (x) { if (suelto <= 0) return; var q = Math.min(suelto, Math.max(0, x.esp - x.pag)); x.pag += q; suelto -= q; }); // pagos viejos sin factura: cubren de la 1ª en adelante
@@ -2679,8 +2690,11 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
     var monto = Math.round(+$("#fa_m").value || 0), ve = $("#fa_v").value;
     if (!(monto > 0) || !ve) { av.innerHTML = '<div class="aviso mal">Poné el monto y la fecha de vencimiento.</div>'; return; }
     if (cerrado(per)) { av.innerHTML = '<div class="aviso mal">El mes está cerrado.</div>'; return; }
+    var dv = variacion(monto, refTramo(f, i)), mot = null;
+    if (dv !== null) { mot = motivoVar(av, dv, refTramo(f, i), "fa_var"); if (!mot) return; }
     var k = factKey(f, per, i), ant = facturaDe(f, per, i), o = { facturas: {} };
-    o.facturas[k] = { fijo_id: f.id, periodo: per, tramo: i, monto: monto, vence: ve, nro: $("#fa_n").value.trim() || null, nota: $("#fa_o").value.trim() || null, por: uid || "", fecha: (ant && ant.fecha) || hoyISO(), editada: ant ? hoyISO() : null };
+    o.facturas[k] = { fijo_id: f.id, periodo: per, tramo: i, monto: monto, vence: ve, nro: $("#fa_n").value.trim() || null, nota: $("#fa_o").value.trim() || null, por: uid || "", fecha: (ant && ant.fecha) || hoyISO(), editada: ant ? hoyISO() : null,
+      var_pct: dv, var_ref: dv !== null ? refTramo(f, i) : null, var_motivo: mot, var_visto: dv !== null ? false : null };
     $("#formFactura button[type=submit]").disabled = true;
     enCola(function () { return DB.doc("base/fijos").update(o); }).then(function () { cerrarPanel(); toast("Factura cargada: " + f.desc); }, function (e) { $("#formFactura button[type=submit]").disabled = false; av.innerHTML = '<div class="aviso mal">' + esc(errTxt(e)) + "</div>"; });
   }
@@ -2711,12 +2725,40 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
       movs.push(m);
     });
     if (err) { av.innerHTML = '<div class="aviso mal">' + esc(err) + "</div>"; return; }
+    var vs = movs.map(function (m) { var f = D.fijos.filter(function (x) { return x.id === m.fijo_id; })[0]; return { m: m, ref: +f.monto || 0, d: variacion(m.monto, +f.monto || 0) }; }).filter(function (z) { return z.d !== null; });
+    if (vs.length) {
+      var em = $("#pv_var");
+      if (!em || !em.value.trim()) { av.innerHTML = '<div class="aviso mal cl-nuevo"><b>Variación grande:</b> ' + vs.map(function (z) { return esc(z.m.desc) + " " + txtVar(z.d, z.ref); }).join(" · ") + '<label style="display:block;margin-top:6px">Motivo (obligatorio)<input id="pv_var" maxlength="120" style="width:100%"></label></div>'; $("#pv_var").focus(); return; }
+      vs.forEach(function (z) { z.m.var_pct = z.d; z.m.var_ref = z.ref; z.m.var_motivo = em.value.trim(); z.m.var_visto = false; });
+    }
     var e0 = errorMovs(movs); if (e0) { av.innerHTML = '<div class="aviso mal">' + esc(e0) + "</div>"; return; }
+    var oe = { fijos: {} }; movs.forEach(function (m) { oe.fijos[m.fijo_id] = { monto: m.monto }; });
     $("#formVarios button[type=submit]").disabled = true;
     movs.reduce(function (pr, z) { return pr.then(function () { return crearMov(z); }); }, Promise.resolve())
+      .then(function () { return enCola(function () { return DB.doc("base/fijos").update(oe); }); })
       .then(function () { cerrarPanel(); toast(movs.length + " pagos registrados"); }, function (e) { $("#formVarios button[type=submit]").disabled = false; av.innerHTML = '<div class="aviso mal">' + esc(e.message) + "</div>"; });
   }
   // Historial anual (solo admin): como la planilla de Excel. Fila = costo fijo, columna = mes. Pagado en verde, falta en rojo.
+  function variacionesPend() {
+    var o = [];
+    D.movimientos.forEach(function (m) { if (m.var_motivo && m.var_visto === false && m.estado !== "excluido") o.push({ tipo: "m", id: m.id, desc: m.desc, d: m.var_pct, ref: m.var_ref, monto: m.monto, mot: m.var_motivo, fecha: m.fecha }); });
+    var fa = obj((S.fijos || {}).facturas);
+    Object.keys(fa).forEach(function (k) { var x = fa[k]; if (x && x.var_motivo && x.var_visto === false) { var f = D.fijos.filter(function (z) { return z.id === x.fijo_id; })[0] || {}; o.push({ tipo: "f", id: k, desc: (f.desc || "") + " · factura " + nomMes(x.periodo), d: x.var_pct, ref: x.var_ref, monto: x.monto, mot: x.var_motivo, fecha: x.fecha }); } });
+    return o.sort(function (a, b) { return String(b.fecha).localeCompare(a.fecha); });
+  }
+  function vVariaciones() {
+    if (!esAdmin) return ""; var xs = variacionesPend(); if (!xs.length) return "";
+    return '<div class="hoja cl-nuevo" style="display:grid;gap:4px"><h3 style="color:var(--claude)">Variaciones grandes para revisar (' + xs.length + ")</h3>" + xs.map(function (x) {
+      return '<div style="display:flex;gap:8px;justify-content:space-between;align-items:center;flex-wrap:wrap"><span><b>' + esc(x.desc) + "</b> · " + $$(x.monto) + " · " + txtVar(x.d, x.ref) + ' · <span class="nota">motivo: ' + esc(x.mot) + "</span></span>" +
+        '<button class="btn chico" data-acc="varVisto" data-t="' + x.tipo + '" data-id="' + esc(x.id) + '">Visto</button></div>';
+    }).join("") + "</div>";
+  }
+  function marcarVarVisto(t, id) {
+    var p;
+    if (t === "f") { var o = { facturas: {} }; o.facturas[id] = { var_visto: true }; p = enCola(function () { return DB.doc("base/fijos").update(o); }); }
+    else { var m = movPorId(id); if (!m) return; p = editarMov(m, { var_visto: true }); }
+    p.then(function () { toast("Marcado como visto"); }, function (e) { toast(e.message); });
+  }
   function vPlanillaAnual() {
     var y = per.slice(0, 4), ms = []; for (var k = 1; k <= 12; k++) ms.push(y + "-" + String(k).padStart(2, "0"));
     var hoyM = hoyISO().slice(0, 7), filas = {}, tot = {};
@@ -2755,7 +2797,7 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
         return '<div class="cob"' + (pe ? ' style="background:var(--gota)"' : "") + '><div class="cob-u">' + esc(f.edificio || (pe ? CORR_TXT[f.corresponde] || "Familia" : "Gral")) + '</div><div class="cob-d"><b>' + esc(f.desc) + "</b>" + (pe ? ' <span class="chip cl-nuevo">' + esc(CORR_TXT[f.corresponde] || f.corresponde) + "</span>" : "") + '<span class="nota">' + esc(f.categoria || "") + (esUnica(f) ? " · factura, vence " + esc(fCorta(vtoFijo(f, per))) : "") + (f.proveedor ? " · " + esc(f.proveedor) : "") + (f.cta_num ? ' · N° cuenta <b class="num">' + esc(f.cta_num) + '</b> <button class="btn chico" type="button" data-acc="copiarTxt" data-t="' + esc(f.cta_num) + '">Copiar</button>' : "") + " · " + esc(FRECS[f.frecuencia] || "Mensual") + " · estimado " + $$(f.monto) + (f.tramos && f.tramos.length > 1 ? ' · <b class="cl-nuevo">' + f.tramos.length + " facturas: vencen " + f.tramos.map(function (t) { return t.vence || "?"; }).join(", ") + "</b>" : (f.dia_vto ? " · vence día " + f.dia_vto : "")) + (f.dia_llega ? ' · <span class="cl-nuevo">llega día ' + f.dia_llega + "</span>" : "") + "</span>" + (f.notas ? '<span class="nota cl-nuevo" style="display:block;white-space:pre-wrap">📝 ' + esc(f.notas) + "</span>" : "") + vTramosFijo(f, x) + vPagosFijo(f, x) + "</div>" +
           '<div class="cob-e">' + est + '</div><div class="cob-a">' + (puedeEscribir && !cerrado(per) ? (usaFacturas(f) ? "" : x.pend || x.parcial ? '<button class="btn pri chico" data-acc="pagarFijo" data-id="' + esc(f.id) + '">Pagar</button>' : '<button class="btn chico" data-acc="pagarFijo" data-id="' + esc(f.id) + '" title="Segunda factura u otro pago del mismo concepto">+ Otro pago</button>') + '<button class="btn chico" data-acc="editFijo" data-id="' + esc(f.id) + '">Editar</button>' : "") + "</div></div>";
       }).join("") : '<p class="nota">No hay costos fijos para este mes.</p>') + "</div>") +
-      vRecuperar() + '<p class="nota">Los "eventuales" (segundas facturas, pagos sueltos) solo aparecen el mes que se pagan. Los gastos variables se cargan con "+ Gasto variable" o desde la caja.</p></section>';
+      vVariaciones() + vRecuperar() + '<p class="nota">Los "eventuales" (segundas facturas, pagos sueltos) solo aparecen el mes que se pagan. Los gastos variables se cargan con "+ Gasto variable" o desde la caja.</p></section>';
   }
   function formPagarFijo(id, tr, pp) {
     pp = pp || per;
@@ -2775,7 +2817,7 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
       '<label>Fecha<input type="date" id="pf_f" value="' + (pp <= hoyISO().slice(0, 7) ? hoyISO() : pp + "-10") + '"></label>' +
       '<label>Pagado con<select id="pf_c">' + ctas.map(function (c) { return opt(c.id, c.nombre, f.cuenta || "efectivo"); }).join("") + "</select></label>" +
       '<label>N° de factura / comprobante<input id="pf_nf" maxlength="40" value="' + esc(t && t.fa && t.fa.nro || "") + '"></label><label>Observación<input id="pf_o" maxlength="120" placeholder="adelanto, 2da factura…"></label>' +
-      '<label class="ancho chk"><input type="checkbox" id="pf_act"' + (pg || (t && t.n > 1) ? "" : " checked") + '> Guardar este monto como el nuevo estimado</label>' +
+      '<p class="nota ancho cl-nuevo" style="grid-column:1/-1">El estimado pasa a ser este pago. Si cambia más de ' + varPct() + "% respecto al último, hay que escribir el motivo.</p>" +
       '<div id="pf_aviso" class="ancho" style="grid-column:1/-1"></div><div class="acciones"><button class="btn pri" type="submit">Registrar pago</button><button class="btn" type="button" data-acc="cerrarPanel">Cancelar</button></div></form>';
   }
   function guardarPagoFijo(id) {
@@ -2794,7 +2836,12 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
     }
     if (trp !== "" && trp != null) { m.tramo = +trp; m.factura_key = factKey(f, m.periodo, +trp); if (nTramos(f) > 1) m.desc = f.desc + " (factura " + (+trp + 1) + "/" + nTramos(f) + ")" + ($("#pf_o").value.trim() ? " (" + $("#pf_o").value.trim() + ")" : ""); }
     if (f.edificio) m.edificio = f.edificio;
-    var act = $("#pf_act").checked && monto !== +f.monto, o = { fijos: {} }; o.fijos[f.id] = { monto: monto, cuenta: m.cuenta };
+    var conFact = m.tramo >= 0 && facturaDe(f, m.periodo, m.tramo), refP = m.tramo >= 0 ? refTramo(f, m.tramo) : +f.monto || 0, dvp = conFact ? null : variacion(monto, refP);
+    if (dvp !== null && !fz) { var mtp = motivoVar(av, dvp, refP, "pf_var"); if (!mtp) return; m.var_pct = dvp; m.var_ref = refP; m.var_motivo = mtp; m.var_visto = false; }
+    // El estimado pasa a ser el último pago (en servicios con facturas, el de esa factura).
+    var o = { fijos: {} }; o.fijos[f.id] = { cuenta: m.cuenta };
+    if (m.tramo >= 0) { o.fijos[f.id].ult_tramo = {}; o.fijos[f.id].ult_tramo[m.tramo] = monto; } else o.fijos[f.id].monto = monto;
+    var act = true;
     $("#formPagoFijo button[type=submit]").disabled = true;
     crearMov(m).then(function () { return act ? enCola(function () { return DB.doc("base/fijos").update(o); }) : null; })
       .then(function () { cerrarPanel(); toast("Pago registrado: " + f.desc); }, function (e) { $("#formPagoFijo button[type=submit]").disabled = false; av.innerHTML = '<div class="aviso mal">' + esc(e.code ? errTxt(e) : e.message) + "</div>"; });
@@ -4214,6 +4261,8 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
       });
     });
     if (fvenc.length) o.push({ tipo: "mal", txt: "Facturas vencidas sin pagar: " + fvenc.slice(0, 6).join(", ") + (fvenc.length > 6 ? "…" : ""), link: "#costos" });
+    var vpend = esAdmin ? variacionesPend() : [];
+    if (vpend.length) o.push({ tipo: "mal", txt: "Variaciones grandes en costos: " + vpend.slice(0, 4).map(function (x) { return x.desc + " " + (x.d > 0 ? "+" : "") + x.d + "%"; }).join(", ") + (vpend.length > 4 ? "…" : ""), link: "#costos" });
     if (sinCargar.length) o.push({ tipo: "mal", txt: "Facturas que ya tendrían que haber llegado y nadie cargó el monto: " + sinCargar.slice(0, 6).join(", ") + (sinCargar.length > 6 ? "…" : ""), link: "#costos" });
     fx.forEach(function (x) { var f = esUnica(x.f) ? vtoFijo(x.f, mes) : mes + "-" + String(Math.min(28, x.f.dia_vto)).padStart(2, "0"), k = dias(f); if (k < 0) venc.push(x.f.desc); else if (k <= aviso) prox.push(x.f.desc + (k === 0 ? " (hoy)" : " (en " + k + " d)")); });
     if (venc.length) o.push({ tipo: "mal", txt: venc.length + " costos fijos vencidos sin pagar: " + venc.slice(0, 6).join(", ") + (venc.length > 6 ? "…" : ""), link: "#costos" });
@@ -4917,13 +4966,14 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
         '<label>Desde el día 20 (%)<input type="number" id="cr_d20" step="0.5" value="' + esc(r.d20) + '"></label><label>Medio electrónico (%)<input type="number" id="cr_dig" step="0.5" value="' + esc(r.digital) + '"></label>' +
         '<label>Día en que vence el alquiler (mora)<input type="number" id="cr_mora" min="1" max="28" value="' + esc(c.dias_mora != null ? c.dias_mora : 10) + '"></label><label>Descuento pronto pago (%)<input type="number" id="cr_pp" step="0.5" value="' + esc(c.desc_pronto != null ? c.desc_pronto : 0) + '"></label>' +
         '<label>Avisar costos fijos con días de anticipación<input type="number" id="cr_av" min="0" max="15" value="' + esc(c.dias_aviso_costo != null ? c.dias_aviso_costo : 3) + '"></label>' +
+        '<label class="cl-nuevo">Variación grande en un costo fijo (%)<input type="number" id="cr_var" min="1" max="200" value="' + esc(varPct()) + '"></label>' +
         '<div id="cr_aviso" class="ancho" style="grid-column:1/-1"></div><div class="acciones">' + (esAdmin ? '<button class="btn pri" type="submit">Guardar</button>' : "") + "</div></form></div>" +
       '<div class="hoja"><h3>Mi clave' + (us ? " · " + esc(us.n) : "") + '</h3><p class="nota">Es la misma clave de AU: si la cambiás acá, también cambia allá.</p><form class="mov" autocomplete="off" id="formClave" novalidate><label>Clave actual<input type="password" id="cl_a" autocomplete="current-password"></label><label>Clave nueva<input type="password" id="cl_n" autocomplete="new-password"></label><label>Repetir clave nueva<input type="password" id="cl_r" autocomplete="new-password"></label>' +
         '<div id="cl_aviso" class="ancho" style="grid-column:1/-1"></div><div class="acciones"><button class="btn pri" type="submit">Cambiar clave</button></div></form></div></section>';
   }
   function guardarCfgRec() {
     var v = function (id) { return +$("#" + id).value; };
-    var o = { recargos: { rec_d5: v("cr_d5"), rec_d10: v("cr_d10"), rec_d20: v("cr_d20"), rec_digital: v("cr_dig"), dias_mora: Math.round(v("cr_mora")) || 10, desc_pronto: v("cr_pp"), dias_aviso_costo: Math.round(v("cr_av")) } };
+    var o = { recargos: { rec_d5: v("cr_d5"), rec_d10: v("cr_d10"), rec_d20: v("cr_d20"), rec_digital: v("cr_dig"), dias_mora: Math.round(v("cr_mora")) || 10, desc_pronto: v("cr_pp"), dias_aviso_costo: Math.round(v("cr_av")), var_pct: v("cr_var") > 0 ? v("cr_var") : 15 } };
     enCola(function () { return DB.doc("base/config").update(o); }).then(function () { toast("Recargos guardados"); }, function (e) { $("#cr_aviso").innerHTML = '<div class="aviso mal">' + esc(errTxt(e)) + "</div>"; });
   }
   function guardarClave() {
@@ -40526,6 +40576,7 @@ tr.c-claude>td,tr.c-claude>td .num,tr.c-claude>td .nota,.hoja.rv.c-claude,.hoja.
     else if (a === "refiNuevo") abrirPanel(formRefi(), "#rf_m");
     else if (a === "loteClaude" && esAdmin && modoClaude()) abrirPanel(formLote(), "#lc_json");
     else if (a === "loteRevisar") revisarLote();
+    else if (a === "varVisto" && esAdmin) marcarVarVisto(b.getAttribute("data-t"), b.getAttribute("data-id"));
     else if (a === "pagarVarios") abrirPanel(formPagarVarios(), "#pv_f");
     else if (a === "planillaAnual" && esAdmin) { FFI.anual = !FFI.anual; render(); }
     else if (a === "irMesCostos") { FFI.anual = false; per = b.getAttribute("data-per"); if (dia && dia.slice(0, 7) !== per) dia = per === hoyISO().slice(0, 7) ? hoyISO() : per + "-01"; var sp = $("#per"); if (sp) { if (![].some.call(sp.options, function (o) { return o.value === per; })) sp.insertAdjacentHTML("beforeend", opt(per, nomMes(per), per)); sp.value = per; } render(); }
