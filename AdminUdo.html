@@ -1789,6 +1789,7 @@ function openFicha(key){
   o+="<div style='display:flex;gap:6px;flex-wrap:wrap;padding-top:10px;border-top:1px solid #334155'>";
   if(i.tel)o+="<a class='wa' href='https://wa.me/"+i.tel+"' target='_blank'>WhatsApp</a>";
   o+="<button class='btn bpu bsm' data-ac='"+ki+"'>Ver Acuerdo</button>";
+  o+="<button class='btn bsm' style='background:#EC4899;color:#fff' onclick='openPromesa("+ki+")'>📅 Promesa de pago</button>";
   o+="<button class='btn bg bsm' data-hev='"+ki+"'>Historial</button>";
   // Enviar form: disponible para todos
   window._fichaFormData={tel:i.tel||"",nom:(i.nombre||"").split(",")[0].trim(),key:key};
@@ -4328,6 +4329,25 @@ function verRenovacionesMes(){
 }
 
 
+// Normaliza telefono argentino para wa.me (549 + 10 digitos)
+function waNum(t){
+  var d=String(t||"").replace(/\D/g,"");if(!d)return "";
+  if(d.indexOf("54")===0)d=d.slice(2);
+  if(d.charAt(0)==="9"&&d.length===11)d=d.slice(1);
+  if(d.charAt(0)==="0")d=d.slice(1);
+  if(d.length===12){for(var al=2;al<=4;al++){if(d.substr(al,2)==="15"){d=d.slice(0,al)+d.slice(al+2);break;}}}
+  return d.length===10?"549"+d:d;
+}
+// Estado de pago del alquiler de una unidad en un mes: {alq, pg, pend}
+function pagoMesUnidad(u,m){
+  var cobsU=oA(DATA.cob).filter(function(c){return c.mes===m&&!c.archivado_hist&&c.unidad===u;});
+  var cobsAlq=cobsU.filter(function(x){return !x.concepto||x.concepto==="Alquiler"||x.concepto==="Alquiler USD";});
+  if(!cobsAlq.length)return null;
+  var pg=cobsAlq.reduce(function(s,x){return s+pT(x);},0);
+  var alq=cobsAlq[0].monto_total+Number(cobsAlq[0].sal_ant||0);
+  return {alq:alq,pg:pg,pend:Math.round(alq-pg),usd:cobsAlq[0].moneda==="USD"};
+}
+var MESES_N=["enero","febrero","marzo","abril","mayo","junio","julio","agosto","septiembre","octubre","noviembre","diciembre"];
 function rAlertas(){
   var h=new Date(),dia=h.getDate(),m=mes();
   var iqA=oA(DATA.iq).filter(function(i){return i.estado==="activo";});
@@ -4337,9 +4357,14 @@ function rAlertas(){
   // Load sent status from Firebase (compartido entre usuarios)
   var sent={}; try{sent=JSON.parse((DATA.cfg_alertas_ok||{})[m]||"{}");} catch(e){sent={}; }
   
-  var grupos={mora:[],pronto:[],ajuste:[],renovacion:[],agenda:[],morosos:[],servicios:[]};
+  var grupos={promesas:[],finmes:[],mora:[],pronto:[],ajuste:[],renovacion:[],agenda:[],morosos:[],servicios:[]};
   
   var cr=getCfgRec();
+  // Fin de mes: penultimo y ultimo dia del mes
+  var ultDia=new Date(h.getFullYear(),h.getMonth()+1,0).getDate();
+  var esFinMes=dia>=ultDia-1;
+  var mSigN=(h.getMonth()+1)%12+1;
+  var mesSigTxt=MESES_N[mSigN-1];
   iqA.forEach(function(inq){
     var cobsU=cobA.filter(function(x){return x.unidad===inq.unidad;});
     var cobsAlq=cobsU.filter(function(x){return !x.concepto||x.concepto==="Alquiler"||x.concepto==="Alquiler USD"||(x.concepto_extra!==undefined&&!x.concepto);});
@@ -4374,6 +4399,15 @@ function rAlertas(){
       var recMonto2=Math.round(alq*(1+recPct2/100));
       grupos.mora.push({key:key+"_mora",u:inq.unidad,nom:inq.nombre,tel:inq.tel,
         msg:"Hola "+nom+". Tu alquiler de "+m.replace("-","/")+" esta en mora ("+atraso+" dia"+(atraso!==1?"s":"")+" de atraso). Total con recargo "+recPct2+"%: "+fmt(recMonto2)+". Adm: 1555787641"});
+    }
+    // Recordatorio fin de mes (politica de pago del mes siguiente)
+    if(esFinMes&&inq.frecuencia!=="semanal"){
+      var esUsdI=inq.moneda==="USD"&&Number(inq.alquiler_usd||0)>0;
+      var base=esUsdI?Number(inq.alquiler_usd):((mSigN===4||mSigN===8||mSigN===12)&&Number(inq.nuevo_alq||0)?Number(inq.nuevo_alq):Number(inq.alquiler||0));
+      var fM=function(n){return esUsdI?"U$S "+Number(n).toLocaleString("es-AR"):fmt(n);};
+      var plena=Math.round(base*(1+cr.rec_d10/100));
+      grupos.finmes.push({key:key+"_finmes",u:inq.unidad,nom:inq.nombre,tel:inq.tel,
+        msg:"Hola "+nom+"! Te recordamos que el alquiler de "+mesSigTxt+" de "+inq.unidad+" se abona en efectivo del 1 al 5 con el valor de pronto pago: "+fM(base)+". Desde el dia 6 corresponde la tarifa plena ("+cr.rec_d10+"% mas): "+fM(plena)+". Si abonas con pago electronico se suma un "+cr.rec_digital+"% adicional. Gracias! Adm: 1555787641"});
     }
     // Renovacion proximos 30 dias
     if(inq.egreso){
@@ -4430,7 +4464,24 @@ function rAlertas(){
   var hoy7=new Date(h); hoy7.setDate(hoy7.getDate()+7);
   var hoyStr=hoy();
   var hoy7Str=hoy7.getFullYear()+"-"+String(hoy7.getMonth()+1).padStart(2,"0")+"-"+String(hoy7.getDate()).padStart(2,"0");
-  evA.filter(function(ev){return ev.fecha>=hoyStr&&ev.fecha<=hoy7Str;})
+  // Promesas de pago: aparecen el dia anterior y el dia prometido; desaparecen si ya pago
+  var manDate=new Date(h);manDate.setDate(manDate.getDate()+1);
+  var manStr=manDate.getFullYear()+"-"+String(manDate.getMonth()+1).padStart(2,"0")+"-"+String(manDate.getDate()).padStart(2,"0");
+  evA.filter(function(ev){return ev.tipo==="pago"&&ev.unidad&&(ev.fecha===hoyStr||ev.fecha===manStr);}).forEach(function(ev){
+    var pm=pagoMesUnidad(ev.unidad,ev.mes_cobro||ev.fecha.slice(0,7));
+    if(pm&&pm.pend<=0)return;
+    var nomP=String(ev.nombre||"").split(",")[0].trim();
+    var esHoy=ev.fecha===hoyStr;
+    var montoTxt="";
+    if(pm){
+      var diaP=Number(ev.fecha.slice(8,10));
+      var mP=diaP>5&&!pm.usd?Math.round(pm.pend*(1+cr.rec_d10/100)):pm.pend;
+      montoTxt=": "+(pm.usd?"U$S "+pm.pend.toLocaleString("es-AR"):fmt(mP))+(diaP>5&&!pm.usd?" (tarifa plena)":"");
+    }
+    grupos.promesas.push({key:"prom_"+ev._key,u:ev.unidad,nom:(ev.nombre||"")+(esHoy?" · prometio pagar HOY":" · promete pagar MANANA")+(ev.notas?" — "+ev.notas:""),tel:ev.tel||"",
+      msg:"Hola "+nomP+", te recuerdo que quedamos en que "+(esHoy?"hoy":"manana")+" "+fecDisp(ev.fecha)+" abonas el alquiler de "+ev.unidad+montoTxt+". Gracias! Adm: 1555787641"});
+  });
+  evA.filter(function(ev){return ev.fecha>=hoyStr&&ev.fecha<=hoy7Str&&!(ev.tipo==="pago"&&ev.unidad);})
     .sort(function(a,b){return a.fecha.localeCompare(b.fecha);})
     .forEach(function(ev){
       grupos.agenda.push({key:"ev_"+ev._key,u:ev.unidad||"",nom:ev.nombre||ev.titulo,tel:ev.tel||"",
@@ -4451,6 +4502,8 @@ function rAlertas(){
   
   // Render each group
   var grupos_config=[
+    {id:"promesas",label:"Promesas de pago",color:"#EC4899"},
+    {id:"finmes",label:"Recordatorio fin de mes (alquiler de "+mesSigTxt+")",color:"#22C55E"},
     {id:"mora",label:"Mora (dia 10+)",color:"#EF4444"},
     {id:"morosos",label:"Pago tardio (dia 5-9)",color:"#F97316"},
     {id:"pronto",label:"Pronto pago (dia 1-4)",color:"#10B981"},
@@ -4482,7 +4535,7 @@ function rAlertas(){
       }
       o+="<div style='color:#64748B;font-size:9px;margin-top:3px'>"+(a.tel||"Sin telefono")+"</div></div>";
       o+="<div style='display:flex;flex-direction:column;gap:4px;min-width:70px'>";
-      if(a.msg&&a.tel) o+="<a class='wa' style='font-size:10px;text-align:center;display:block;padding:4px 0' href='https://wa.me/"+a.tel+"?text="+encodeURIComponent(a.msg)+"' target='_blank' id='wa_"+msgId+"'>WA</a>";
+      if(a.msg&&a.tel) o+="<a class='wa' style='font-size:10px;text-align:center;display:block;padding:4px 0' href='https://wa.me/"+waNum(a.tel)+"?text="+encodeURIComponent(a.msg)+"' target='_blank' id='wa_"+msgId+"'>WA</a>";
       if(a.msg) o+="<button class='btn bp bsm' data-cp='"+msgId+"' style='font-size:10px'>Copiar</button>";
       o+="<button class='btn bok bsm' data-ok='"+a.key+"' style='font-size:10px'>OK ✓</button>";
       o+="</div></div></div>";
@@ -4521,6 +4574,23 @@ function rAlertas(){
       rAlertas();return;
     }
   };
+}
+function openPromesa(ki){
+  var key=kget(ki),i=(DATA.iq||{})[key];if(!i){alert("No encontre el inquilino");return;}
+  window._promKey=key;
+  var o="<div style='font-size:12px;margin-bottom:8px'>"+bdg(i.unidad,"#EC4899")+" "+esc(i.nombre||"")+"</div>";
+  o+=fld("pr-f","Fecha en que prometio pagar *","","date");
+  o+="<div class='fld'><label class='lbl'>Nota (opcional)</label><input class='inp' id='pr-no' placeholder='ej: paga por transferencia'/></div>";
+  o+="<div style='color:#64748B;font-size:11px;margin-top:6px'>Aparece en Alertas el dia anterior y el dia prometido, con el WhatsApp listo. Si paga antes, deja de aparecer.</div>";
+  o+="<div style='display:flex;justify-content:flex-end;gap:7px;margin-top:12px'><button class='btn bg bsm' onclick='closeModal()'>Cancelar</button><button class='btn bok bsm' onclick='savePromesa()'>Guardar</button></div>";
+  openModal("Promesa de pago",o);
+}
+function savePromesa(){
+  var i=(DATA.iq||{})[window._promKey];var f=G("pr-f").value;
+  if(!i||!f){alert("Pone la fecha");return;}
+  var pmA=pagoMesUnidad(i.unidad,mes());var mC=(pmA&&pmA.pend>0)?mes():f.slice(0,7);
+  DB.ref("ev").push({fecha:f,tipo:"pago",titulo:"Pago prometido",unidad:i.unidad,nombre:i.nombre||"",tel:i.tel||"",notas:G("pr-no").value||"",id_ac:i.id_ac||"",mes_cobro:mC});
+  closeModal();alert("Promesa guardada para el "+fecDisp(f)+".");
 }
 function limpiarOk(){
   if(!confirm("Limpiar todas las alertas marcadas como OK?"))return;
